@@ -1,6 +1,7 @@
 package osimage
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -263,19 +264,56 @@ func mountLinuxISO(src, mountPoint string) error {
 	return cmd.Run()
 }
 
+// absWindowsPath 把（可能是相对路径的）ISO/目录路径转为绝对路径。
+// Windows 的 Mount-DiskImage/Dismount-DiskImage 要求绝对路径，传相对路径会报
+// HRESULT 0x80070003「系统找不到指定的路径」，即使该文件确实存在。
+func absWindowsPath(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", fmt.Errorf("resolve path %q: %w", p, err)
+	}
+	return filepath.Clean(abs), nil
+}
+
+// windowsISOPSPrefix 让 Windows 下的挂载命令出错时返回非零退出码，
+// 并以 UTF-8 输出错误信息（避免中文系统默认编码导致日志乱码）。
+const windowsISOPSPrefix = `$ErrorActionPreference='Stop'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; `
+
+func psErrorMessage(errOut, stdOut []byte, err error) string {
+	msg := strings.TrimSpace(string(errOut))
+	if msg == "" {
+		msg = strings.TrimSpace(string(stdOut))
+	}
+	if msg == "" {
+		msg = err.Error()
+	}
+	return msg
+}
+
 func mountWindowsISO(src string) (string, error) {
-	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command",
-		fmt.Sprintf(`$img = Mount-DiskImage -ImagePath "%s" -StorageType ISO -Access ReadOnly -PassThru; ($img | Get-Volume).DriveLetter`, src))
-	hideWindow(cmd)
-	out, err := cmd.Output()
+	absSrc, err := absWindowsPath(src)
 	if err != nil {
 		return "", fmt.Errorf("mount iso on windows: %w", err)
 	}
-	driveLetter := strings.TrimSpace(string(out))
-	if driveLetter == "" {
-		return "", fmt.Errorf("mount iso on windows: no drive letter returned")
+	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command",
+		windowsISOPSPrefix+`$img = Mount-DiskImage -ImagePath $env:PXELAB_ISO_PATH -StorageType ISO -Access ReadOnly -PassThru; ($img | Get-Volume).DriveLetter`)
+	cmd.Env = append(os.Environ(), "PXELAB_ISO_PATH="+absSrc)
+	hideWindow(cmd)
+	var out, errBuf bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("mount iso on windows: %s", psErrorMessage(errBuf.Bytes(), out.Bytes(), err))
 	}
-	return driveLetter + ":\\", nil
+	driveLetter := strings.TrimSpace(out.String())
+	if i := strings.IndexByte(driveLetter, '\n'); i >= 0 {
+		driveLetter = strings.TrimSpace(driveLetter[:i])
+	}
+	driveLetter = strings.ToUpper(strings.TrimSpace(driveLetter))
+	if len(driveLetter) != 1 || driveLetter[0] < 'A' || driveLetter[0] > 'Z' {
+		return "", fmt.Errorf("mount iso on windows: unexpected drive letter %q", driveLetter)
+	}
+	return driveLetter + `:\`, nil
 }
 
 // UnmountISO dismounts an ISO.
@@ -295,8 +333,13 @@ func unmountLinuxISO(mountPoint string) error {
 }
 
 func unmountWindowsISO(isoPath string) error {
+	absPath, err := absWindowsPath(isoPath)
+	if err != nil {
+		return fmt.Errorf("unmount iso on windows: %w", err)
+	}
 	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command",
-		fmt.Sprintf(`Dismount-DiskImage -ImagePath "%s"`, isoPath))
+		windowsISOPSPrefix+`Dismount-DiskImage -ImagePath $env:PXELAB_ISO_PATH`)
+	cmd.Env = append(os.Environ(), "PXELAB_ISO_PATH="+absPath)
 	hideWindow(cmd)
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
@@ -343,15 +386,33 @@ func extractLinuxISO(src, dest string) error {
 }
 
 func extractWindowsISO(src, dest string) error {
-	// $ErrorActionPreference=Stop 让 Copy-Item 等错误以非零码退出，避免静默失败
-	psCmd := fmt.Sprintf(
-		`$ErrorActionPreference='Stop'; $img = Mount-DiskImage -ImagePath "%s" -StorageType ISO -PassThru; $vol = $img | Get-Volume; $drv = $vol.DriveLetter + ":\"; Copy-Item -Path "$drv*" -Destination "%s" -Recurse -Force; Dismount-DiskImage -ImagePath "%s"`,
-		src, dest, src)
-	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", psCmd)
-	hideWindow(cmd)
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
+	absSrc, err := absWindowsPath(src)
+	if err != nil {
 		return fmt.Errorf("extract iso on windows: %w", err)
+	}
+	absDest, err := absWindowsPath(dest)
+	if err != nil {
+		return fmt.Errorf("extract iso on windows: %w", err)
+	}
+	// try/finally 保证复制失败时仍卸载 ISO
+	psCmd := windowsISOPSPrefix + `
+$img = Mount-DiskImage -ImagePath $env:PXELAB_ISO_PATH -StorageType ISO -Access ReadOnly -PassThru
+try {
+    $letter = ($img | Get-Volume).DriveLetter
+    if (-not $letter) { throw 'no drive letter returned' }
+    $drv = $letter + ':\'
+    Copy-Item -Path "$drv*" -Destination $env:PXELAB_DEST_PATH -Recurse -Force
+} finally {
+    Dismount-DiskImage -ImagePath $env:PXELAB_ISO_PATH -ErrorAction SilentlyContinue
+}`
+	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", psCmd)
+	cmd.Env = append(os.Environ(), "PXELAB_ISO_PATH="+absSrc, "PXELAB_DEST_PATH="+absDest)
+	hideWindow(cmd)
+	var out, errBuf bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("extract iso on windows: %s", psErrorMessage(errBuf.Bytes(), out.Bytes(), err))
 	}
 	// 防御：目标目录为空视为失败
 	if entries, _ := os.ReadDir(dest); len(entries) == 0 {
