@@ -1696,6 +1696,7 @@
     "notMountedTag": "Not mounted",
     "error": "Error",
     "extract": "Extract",
+    "extracting": "Extracting…",
     "mount": "Mount",
     "unmount": "Unmount",
     "delete": "Delete",

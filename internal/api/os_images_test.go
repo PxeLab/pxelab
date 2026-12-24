@@ -131,6 +131,30 @@ func TestSetCatalogLocalRejectsUnextracted(t *testing.T) {
 	}
 }
 
+func TestExtractRejectsConcurrentRequest(t *testing.T) {
+	h, st, _ := newOSImageHandlerWithCatalog(t)
+	if err := st.CreateOSImage(t.Context(), &models.OSImage{
+		ID:       1,
+		Name:     "openEuler-24.03",
+		Status:   "ready",
+		Filename: "openEuler.iso",
+	}); err != nil {
+		t.Fatalf("seed os image: %v", err)
+	}
+
+	// 模拟该镜像的提取正在执行
+	h.extracting.Store(uint(1), struct{}{})
+	defer h.extracting.Delete(uint(1))
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/os-images/1/extract", nil)
+	req = withChiParams(req, "id", "1")
+	w := httptest.NewRecorder()
+	h.Extract(w, req)
+	if code := w.Result().StatusCode; code != http.StatusConflict {
+		t.Fatalf("expected 409 for concurrent extract, got %d: %s", code, w.Body.String())
+	}
+}
+
 func findWindowsDistro(c *netboot.Catalog) *netboot.Distro {
 	for _, d := range c.Distros {
 		if strings.Contains(strings.ToLower(d.Name), "windows") {

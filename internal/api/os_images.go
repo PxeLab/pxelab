@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"encoding/json"
@@ -31,6 +32,7 @@ type OSImageHandler struct {
 	eventBus   *eventbus.Bus
 	netbootMgr *netboot.Manager
 	bootFS     *boot.BootFileServer // 驱动包目录来源（WIM 离线注入），可为 nil（不支持注入）
+	extracting sync.Map             // 正在执行 Extract 的镜像 ID，防止并发挂载/复制同一 ISO
 }
 
 func NewOSImageHandler(st store.Interface, cfg *config.Config, bus *eventbus.Bus, netbootMgr *netboot.Manager, bootFS *boot.BootFileServer) *OSImageHandler {
@@ -355,6 +357,13 @@ func (h *OSImageHandler) Extract(w http.ResponseWriter, r *http.Request) {
 		Error(w, http.StatusBadRequest, "image is not ready")
 		return
 	}
+	// 同一镜像的提取会挂载同一 ISO 并写入同一目标目录，并发执行会互相卸载导致失败；
+	// 用 in-flight 标记拒绝重复请求（不同镜像仍可并行提取）。
+	if _, loaded := h.extracting.LoadOrStore(uint(id), struct{}{}); loaded {
+		Error(w, http.StatusConflict, "image is already being extracted")
+		return
+	}
+	defer h.extracting.Delete(uint(id))
 	// 提取到 boot 服务树下的 isos 目录：HTTP /boot/isos/*、TFTP、NFS 默认导出立即可达，
 	// kickstart/应答模板可直接用 http://<server>/boot/isos/<dir>/ 作为安装源
 	extractDir := filepath.Join(h.bootIsosDir(), fmt.Sprintf("%d-%s", img.ID, sanitizeDirName(img.Name)))

@@ -89,6 +89,7 @@ export default function OSImages() {
   const [images, setImages] = useState<OSImage[]>([])
   const [loading, setLoading] = useState(true)
   const [uploading, setUploading] = useState(false)
+  const [extractingIds, setExtractingIds] = useState<number[]>([])
   const [uploadProgress, setUploadProgress] = useState<{ name: string; percent: number } | null>(null)
   const [search, setSearch] = useState('')
   const [typeFilter, setTypeFilter] = useState<'all' | DistroKind>('all')
@@ -179,11 +180,14 @@ export default function OSImages() {
   }
 
   const handleExtract = async (id: number) => {
+    if (extractingIds.includes(id)) return
+    setExtractingIds(prev => [...prev, id])
     try {
       await api.extractOSImage(id)
       success(t('osImages.extracted'))
       await loadImages()
     } catch (err: any) { showError(err.message) }
+    finally { setExtractingIds(prev => prev.filter(x => x !== id)) }
   }
 
   const handleMount = async (id: number) => {
@@ -418,8 +422,12 @@ export default function OSImages() {
           {img.status === 'ready' && (
             <>
               {!img.extracted_to && (
-                <button onClick={() => handleExtract(img.id!)} className={`${actionBtn} hover:bg-accent-orange/15 hover:text-accent-orange`}>
-                  <FileArchive size={11} /> {t('osImages.extract')}
+                <button
+                  disabled={extractingIds.includes(img.id!)}
+                  onClick={() => handleExtract(img.id!)}
+                  className={`${actionBtn} hover:bg-accent-orange/15 hover:text-accent-orange disabled:opacity-50 disabled:cursor-not-allowed`}
+                >
+                  <FileArchive size={11} /> {extractingIds.includes(img.id!) ? t('osImages.extracting') : t('osImages.extract')}
                 </button>
               )}
               {!img.mount_point ? (

@@ -1697,6 +1697,7 @@
     "notMountedTag": "未挂载",
     "error": "错误",
     "extract": "提取",
+    "extracting": "提取中…",
     "mount": "挂载",
     "unmount": "卸载",
     "delete": "删除",
