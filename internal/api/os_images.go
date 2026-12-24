@@ -32,7 +32,7 @@ type OSImageHandler struct {
 	eventBus   *eventbus.Bus
 	netbootMgr *netboot.Manager
 	bootFS     *boot.BootFileServer // 驱动包目录来源（WIM 离线注入），可为 nil（不支持注入）
-	extracting sync.Map             // 正在执行 Extract 的镜像 ID，防止并发挂载/复制同一 ISO
+	isoOps     sync.Map             // 正在执行 Extract/Mount/Unmount 的镜像 ID，防止并发操作同一 ISO 的挂载
 }
 
 func NewOSImageHandler(st store.Interface, cfg *config.Config, bus *eventbus.Bus, netbootMgr *netboot.Manager, bootFS *boot.BootFileServer) *OSImageHandler {
@@ -208,6 +208,12 @@ func (h *OSImageHandler) Upload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *OSImageHandler) processImage(id uint, isoPath string) {
+	// 同一镜像可能同时被上传、导入或重新解析触发；Windows 上并发挂载同一 ISO 会挂出
+	// 多个光驱盘符并互相卸载，这里用 in-flight 标记保证同一镜像同时只解析一次。
+	if _, loaded := h.isoOps.LoadOrStore(id, struct{}{}); loaded {
+		return
+	}
+	defer h.isoOps.Delete(id)
 	ctx := rCtx()
 	img, err := h.store.GetOSImage(ctx, id)
 	if err != nil {
@@ -334,6 +340,10 @@ func (h *OSImageHandler) Reprocess(w http.ResponseWriter, r *http.Request) {
 		Error(w, http.StatusNotFound, "image not found")
 		return
 	}
+	if _, busy := h.isoOps.Load(img.ID); busy {
+		Error(w, http.StatusConflict, "image is already being processed")
+		return
+	}
 	img.Status = "validating"
 	img.ErrorMessage = ""
 	h.store.UpdateOSImage(ctx, img)
@@ -357,13 +367,13 @@ func (h *OSImageHandler) Extract(w http.ResponseWriter, r *http.Request) {
 		Error(w, http.StatusBadRequest, "image is not ready")
 		return
 	}
-	// 同一镜像的提取会挂载同一 ISO 并写入同一目标目录，并发执行会互相卸载导致失败；
-	// 用 in-flight 标记拒绝重复请求（不同镜像仍可并行提取）。
-	if _, loaded := h.extracting.LoadOrStore(uint(id), struct{}{}); loaded {
-		Error(w, http.StatusConflict, "image is already being extracted")
+	// 同一镜像的提取会挂载同一 ISO 并写入同一目标目录，与其他 ISO 操作并发会互相卸载导致失败；
+	// 用 in-flight 标记拒绝重复请求（不同镜像仍可并行处理）。
+	if _, loaded := h.isoOps.LoadOrStore(uint(id), struct{}{}); loaded {
+		Error(w, http.StatusConflict, "image is already being processed")
 		return
 	}
-	defer h.extracting.Delete(uint(id))
+	defer h.isoOps.Delete(uint(id))
 	// 提取到 boot 服务树下的 isos 目录：HTTP /boot/isos/*、TFTP、NFS 默认导出立即可达，
 	// kickstart/应答模板可直接用 http://<server>/boot/isos/<dir>/ 作为安装源
 	extractDir := filepath.Join(h.bootIsosDir(), fmt.Sprintf("%d-%s", img.ID, sanitizeDirName(img.Name)))
@@ -388,6 +398,15 @@ func (h *OSImageHandler) Mount(w http.ResponseWriter, r *http.Request) {
 		Error(w, http.StatusNotFound, "image not found")
 		return
 	}
+	if img.MountPoint != "" {
+		Error(w, http.StatusConflict, "image is already mounted")
+		return
+	}
+	if _, loaded := h.isoOps.LoadOrStore(uint(id), struct{}{}); loaded {
+		Error(w, http.StatusConflict, "image is already being processed")
+		return
+	}
+	defer h.isoOps.Delete(uint(id))
 	mountDir := h.mountDir(img.ID)
 	actualMount, err := osimage.MountISO(h.isoPathOf(img), mountDir)
 	if err != nil {
@@ -411,6 +430,11 @@ func (h *OSImageHandler) Unmount(w http.ResponseWriter, r *http.Request) {
 		Error(w, http.StatusNotFound, "image not found")
 		return
 	}
+	if _, loaded := h.isoOps.LoadOrStore(uint(id), struct{}{}); loaded {
+		Error(w, http.StatusConflict, "image is already being processed")
+		return
+	}
+	defer h.isoOps.Delete(uint(id))
 	if img.MountPoint == "" {
 		Error(w, http.StatusBadRequest, "not mounted")
 		return

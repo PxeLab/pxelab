@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -143,8 +144,8 @@ func TestExtractRejectsConcurrentRequest(t *testing.T) {
 	}
 
 	// 模拟该镜像的提取正在执行
-	h.extracting.Store(uint(1), struct{}{})
-	defer h.extracting.Delete(uint(1))
+	h.isoOps.Store(uint(1), struct{}{})
+	defer h.isoOps.Delete(uint(1))
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/os-images/1/extract", nil)
 	req = withChiParams(req, "id", "1")
@@ -152,6 +153,62 @@ func TestExtractRejectsConcurrentRequest(t *testing.T) {
 	h.Extract(w, req)
 	if code := w.Result().StatusCode; code != http.StatusConflict {
 		t.Fatalf("expected 409 for concurrent extract, got %d: %s", code, w.Body.String())
+	}
+}
+
+func TestMountRejectsConcurrentAndAlreadyMounted(t *testing.T) {
+	h, st, _ := newOSImageHandlerWithCatalog(t)
+	if err := st.CreateOSImage(t.Context(), &models.OSImage{
+		Name:     "openEuler-24.03-arm",
+		Status:   "ready",
+		Filename: "openEuler-arm.iso",
+	}); err != nil {
+		t.Fatalf("seed os image: %v", err)
+	}
+	imgs, err := st.ListOSImages(t.Context())
+	if err != nil || len(imgs) == 0 {
+		t.Fatalf("list os images: %v (count=%d)", err, len(imgs))
+	}
+	id := imgs[0].ID
+	idStr := strconv.FormatUint(uint64(id), 10)
+
+	// 模拟该镜像的挂载/提取/卸载正在执行
+	h.isoOps.Store(id, struct{}{})
+	mountReq := withChiParams(httptest.NewRequest(http.MethodPost, "/api/v1/os-images/"+idStr+"/mount", nil), "id", idStr)
+	w := httptest.NewRecorder()
+	h.Mount(w, mountReq)
+	if code := w.Result().StatusCode; code != http.StatusConflict {
+		t.Fatalf("expected 409 for concurrent mount, got %d: %s", code, w.Body.String())
+	}
+
+	unmountReq := withChiParams(httptest.NewRequest(http.MethodPost, "/api/v1/os-images/"+idStr+"/unmount", nil), "id", idStr)
+	w = httptest.NewRecorder()
+	h.Unmount(w, unmountReq)
+	if code := w.Result().StatusCode; code != http.StatusConflict {
+		t.Fatalf("expected 409 for concurrent unmount, got %d: %s", code, w.Body.String())
+	}
+
+	reprocessReq := withChiParams(httptest.NewRequest(http.MethodPost, "/api/v1/os-images/"+idStr+"/reprocess", nil), "id", idStr)
+	w = httptest.NewRecorder()
+	h.Reprocess(w, reprocessReq)
+	if code := w.Result().StatusCode; code != http.StatusConflict {
+		t.Fatalf("expected 409 for concurrent reprocess, got %d: %s", code, w.Body.String())
+	}
+	h.isoOps.Delete(id)
+
+	// 已挂载状态下再次挂载应被拒绝
+	img, err := st.GetOSImage(t.Context(), id)
+	if err != nil {
+		t.Fatalf("get os image: %v", err)
+	}
+	img.MountPoint = `G:\`
+	if err := st.UpdateOSImage(t.Context(), img); err != nil {
+		t.Fatalf("update os image: %v", err)
+	}
+	w = httptest.NewRecorder()
+	h.Mount(w, mountReq)
+	if code := w.Result().StatusCode; code != http.StatusConflict {
+		t.Fatalf("expected 409 for already mounted, got %d: %s", code, w.Body.String())
 	}
 }
 

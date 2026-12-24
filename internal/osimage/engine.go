@@ -295,8 +295,10 @@ func mountWindowsISO(src string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("mount iso on windows: %w", err)
 	}
+	// 同一 ISO 重复调用 Mount-DiskImage 会在 Windows 上挂出多个光驱盘符（F:、G: …）；
+	// 若已经挂载则直接复用现有盘符，避免重复挂载与后续卸载互相干扰。
 	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command",
-		windowsISOPSPrefix+`$img = Mount-DiskImage -ImagePath $env:PXELAB_ISO_PATH -StorageType ISO -Access ReadOnly -PassThru; ($img | Get-Volume).DriveLetter`)
+		windowsISOPSPrefix+`$iso = $env:PXELAB_ISO_PATH; $img = Get-DiskImage -ImagePath $iso -ErrorAction SilentlyContinue; if (-not $img -or -not $img.Attached) { $img = Mount-DiskImage -ImagePath $iso -StorageType ISO -Access ReadOnly -PassThru }; ($img | Get-Volume).DriveLetter`)
 	cmd.Env = append(os.Environ(), "PXELAB_ISO_PATH="+absSrc)
 	hideWindow(cmd)
 	var out, errBuf bytes.Buffer

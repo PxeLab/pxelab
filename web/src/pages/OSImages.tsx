@@ -89,7 +89,7 @@ export default function OSImages() {
   const [images, setImages] = useState<OSImage[]>([])
   const [loading, setLoading] = useState(true)
   const [uploading, setUploading] = useState(false)
-  const [extractingIds, setExtractingIds] = useState<number[]>([])
+  const [busyIds, setBusyIds] = useState<number[]>([])
   const [uploadProgress, setUploadProgress] = useState<{ name: string; percent: number } | null>(null)
   const [search, setSearch] = useState('')
   const [typeFilter, setTypeFilter] = useState<'all' | DistroKind>('all')
@@ -180,22 +180,25 @@ export default function OSImages() {
   }
 
   const handleExtract = async (id: number) => {
-    if (extractingIds.includes(id)) return
-    setExtractingIds(prev => [...prev, id])
+    if (busyIds.includes(id)) return
+    setBusyIds(prev => [...prev, id])
     try {
       await api.extractOSImage(id)
       success(t('osImages.extracted'))
       await loadImages()
     } catch (err: any) { showError(err.message) }
-    finally { setExtractingIds(prev => prev.filter(x => x !== id)) }
+    finally { setBusyIds(prev => prev.filter(x => x !== id)) }
   }
 
   const handleMount = async (id: number) => {
+    if (busyIds.includes(id)) return
+    setBusyIds(prev => [...prev, id])
     try {
       await api.mountOSImage(id)
       success(t('osImages.mounted'))
       await loadImages()
     } catch (err: any) { showError(err.message) }
+    finally { setBusyIds(prev => prev.filter(x => x !== id)) }
   }
 
   const openCreateWds = (img: OSImage) => {
@@ -222,11 +225,14 @@ export default function OSImages() {
   }
 
   const handleUnmount = async (id: number) => {
+    if (busyIds.includes(id)) return
+    setBusyIds(prev => [...prev, id])
     try {
       await api.unmountOSImage(id)
       success(t('osImages.unmounted'))
       await loadImages()
     } catch (err: any) { showError(err.message) }
+    finally { setBusyIds(prev => prev.filter(x => x !== id)) }
   }
 
   const handleReprocess = async (id: number) => {
@@ -423,20 +429,28 @@ export default function OSImages() {
             <>
               {!img.extracted_to && (
                 <button
-                  disabled={extractingIds.includes(img.id!)}
+                  disabled={busyIds.includes(img.id!)}
                   onClick={() => handleExtract(img.id!)}
                   className={`${actionBtn} hover:bg-accent-orange/15 hover:text-accent-orange disabled:opacity-50 disabled:cursor-not-allowed`}
                 >
-                  <FileArchive size={11} /> {extractingIds.includes(img.id!) ? t('osImages.extracting') : t('osImages.extract')}
+                  <FileArchive size={11} /> {busyIds.includes(img.id!) ? t('osImages.extracting') : t('osImages.extract')}
                 </button>
               )}
               {!img.mount_point ? (
-                <button onClick={() => handleMount(img.id!)} className={`${actionBtn} hover:bg-blue-500/15 hover:text-info`}>
-                  <HardDrive size={11} /> {t('osImages.mount')}
+                <button
+                  disabled={busyIds.includes(img.id!)}
+                  onClick={() => handleMount(img.id!)}
+                  className={`${actionBtn} hover:bg-blue-500/15 hover:text-info disabled:opacity-50 disabled:cursor-not-allowed`}
+                >
+                  <HardDrive size={11} /> {busyIds.includes(img.id!) ? t('osImages.mounting') : t('osImages.mount')}
                 </button>
               ) : (
-                <button onClick={() => setUnmountTarget(img)} className={`${actionBtn} hover:bg-accent-yellow/15 hover:text-warning`}>
-                  <HardDrive size={11} /> {t('osImages.unmount')}
+                <button
+                  disabled={busyIds.includes(img.id!)}
+                  onClick={() => setUnmountTarget(img)}
+                  className={`${actionBtn} hover:bg-accent-yellow/15 hover:text-warning disabled:opacity-50 disabled:cursor-not-allowed`}
+                >
+                  <HardDrive size={11} /> {busyIds.includes(img.id!) ? t('osImages.unmounting') : t('osImages.unmount')}
                 </button>
               )}
             </>
@@ -648,7 +662,7 @@ export default function OSImages() {
       <ConfirmDialog
         open={!!unmountTarget}
         onClose={() => setUnmountTarget(null)}
-        onConfirm={() => { if (unmountTarget?.id) handleUnmount(unmountTarget.id) }}
+        onConfirm={() => { if (unmountTarget?.id) handleUnmount(unmountTarget.id); setUnmountTarget(null) }}
         title={t('osImages.unmount')} confirmLabel={t('osImages.unmount')}
         message={t('osImages.confirmUnmount', { name: unmountTarget?.name })}
       />
