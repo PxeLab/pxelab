@@ -297,8 +297,9 @@ func mountWindowsISO(src string) (string, error) {
 	}
 	// 同一 ISO 重复调用 Mount-DiskImage 会在 Windows 上挂出多个光驱盘符（F:、G: …）；
 	// 若已经挂载则直接复用现有盘符，避免重复挂载与后续卸载互相干扰。
+	// Get-DiskImage 在多重挂载时会返回数组，需用 @() 归一化后显式判断 Attached。
 	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command",
-		windowsISOPSPrefix+`$iso = $env:PXELAB_ISO_PATH; $img = Get-DiskImage -ImagePath $iso -ErrorAction SilentlyContinue; if (-not $img -or -not $img.Attached) { $img = Mount-DiskImage -ImagePath $iso -StorageType ISO -Access ReadOnly -PassThru }; ($img | Get-Volume).DriveLetter`)
+		windowsISOPSPrefix+`$iso = $env:PXELAB_ISO_PATH; $attached = @(Get-DiskImage -ImagePath $iso -ErrorAction SilentlyContinue | Where-Object { $_.Attached }); if ($attached.Count -eq 0) { $attached = @(Mount-DiskImage -ImagePath $iso -StorageType ISO -Access ReadOnly -PassThru) }; ($attached[0] | Get-Volume).DriveLetter`)
 	cmd.Env = append(os.Environ(), "PXELAB_ISO_PATH="+absSrc)
 	hideWindow(cmd)
 	var out, errBuf bytes.Buffer
@@ -334,17 +335,40 @@ func unmountLinuxISO(mountPoint string) error {
 	return cmd.Run()
 }
 
+// windowsISOUnmountSnippet 卸载 ISO 并等待其完全 detach。
+// 同一 ISO 可能被挂载多次（Windows 允许多个 CD-ROM 盘符），Dismount-DiskImage 每次只卸一个，
+// 因此循环卸载直到 Attached 全部消失；若本就未挂载则直接成功（幂等，便于清理陈旧的 mount_point）。
+const windowsISOUnmountSnippet = `$iso = $env:PXELAB_ISO_PATH
+for ($i = 0; $i -lt 8; $i++) {
+    $attached = @(Get-DiskImage -ImagePath $iso -ErrorAction SilentlyContinue | Where-Object { $_.Attached })
+    if ($attached.Count -eq 0) { break }
+    Dismount-DiskImage -ImagePath $iso -ErrorAction Stop | Out-Null
+    Start-Sleep -Milliseconds 300
+}
+$left = @(Get-DiskImage -ImagePath $iso -ErrorAction SilentlyContinue | Where-Object { $_.Attached })
+if ($left.Count -gt 0) { throw "failed to dismount ISO: $($left.Count) mount(s) still attached" }
+`
+
+// unmountWindowsISO 卸载 ISO。
+// 不能把 os.Stderr 直接交给子进程：PxeLab 以无控制台方式（GUI / Start-Process 隐藏窗口）运行时
+// os.Stderr 是无效句柄，Go 的 fork/exec 会立即失败并返回 "The request is not supported"，
+// 导致卸载接口 500。这里与 mount/extract 一致，用 buffer 捕获输出并回传错误信息。
 func unmountWindowsISO(isoPath string) error {
 	absPath, err := absWindowsPath(isoPath)
 	if err != nil {
 		return fmt.Errorf("unmount iso on windows: %w", err)
 	}
 	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command",
-		windowsISOPSPrefix+`Dismount-DiskImage -ImagePath $env:PXELAB_ISO_PATH`)
+		windowsISOPSPrefix+windowsISOUnmountSnippet)
 	cmd.Env = append(os.Environ(), "PXELAB_ISO_PATH="+absPath)
 	hideWindow(cmd)
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	var out, errBuf bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("unmount iso on windows: %s", psErrorMessage(errBuf.Bytes(), out.Bytes(), err))
+	}
+	return nil
 }
 
 func ValidateISO(path string) error {
@@ -396,16 +420,32 @@ func extractWindowsISO(src, dest string) error {
 	if err != nil {
 		return fmt.Errorf("extract iso on windows: %w", err)
 	}
-	// try/finally 保证复制失败时仍卸载 ISO
+	// 先复用已挂载的 ISO（避免 Mount-DiskImage 重复挂出多个光驱盘符）；
+	// try/finally 保证复制失败时仍卸载本次挂载的 ISO。
 	psCmd := windowsISOPSPrefix + `
-$img = Mount-DiskImage -ImagePath $env:PXELAB_ISO_PATH -StorageType ISO -Access ReadOnly -PassThru
+$iso = $env:PXELAB_ISO_PATH
+$mountedHere = $false
+$att = @(Get-DiskImage -ImagePath $iso -ErrorAction SilentlyContinue | Where-Object { $_.Attached })
+if ($att.Count -gt 0) {
+    $img = $att[0]
+} else {
+    $img = Mount-DiskImage -ImagePath $iso -StorageType ISO -Access ReadOnly -PassThru
+    $mountedHere = $true
+}
 try {
     $letter = ($img | Get-Volume).DriveLetter
     if (-not $letter) { throw 'no drive letter returned' }
     $drv = $letter + ':\'
     Copy-Item -Path "$drv*" -Destination $env:PXELAB_DEST_PATH -Recurse -Force
 } finally {
-    Dismount-DiskImage -ImagePath $env:PXELAB_ISO_PATH -ErrorAction SilentlyContinue
+    if ($mountedHere) {
+        for ($i = 0; $i -lt 8; $i++) {
+            $a = @(Get-DiskImage -ImagePath $iso -ErrorAction SilentlyContinue | Where-Object { $_.Attached })
+            if ($a.Count -eq 0) { break }
+            Dismount-DiskImage -ImagePath $iso -ErrorAction SilentlyContinue | Out-Null
+            Start-Sleep -Milliseconds 300
+        }
+    }
 }`
 	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", psCmd)
 	cmd.Env = append(os.Environ(), "PXELAB_ISO_PATH="+absSrc, "PXELAB_DEST_PATH="+absDest)
